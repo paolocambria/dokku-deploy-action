@@ -1,0 +1,160 @@
+name: 'Dokku Deploy via Cloudflare Access'
+description: 'Push current git ref to a Dokku app on the BitleApps VPS over Cloudflare Access with non-interactive service-token auth, capture failures into an artifact, and notify Telegram/Uptime Kuma.'
+author: 'paolocambria'
+branding:
+  icon: 'upload-cloud'
+  color: 'blue'
+
+inputs:
+  app_name:
+    description: 'Dokku app name'
+    required: true
+  ssh_key:
+    description: 'Private ed25519 SSH key registered with Dokku (github-ci)'
+    required: true
+  cf_client_id:
+    description: 'Cloudflare Access service token client ID'
+    required: true
+  cf_client_secret:
+    description: 'Cloudflare Access service token client secret'
+    required: true
+  dokku_host:
+    description: 'Hostname of the Dokku CF Access endpoint'
+    required: false
+    default: 'dokku.bitleapps.com'
+  git_ref:
+    description: 'Local git ref to push (defaults to the checked-out HEAD)'
+    required: false
+    default: 'HEAD'
+  remote_branch:
+    description: 'Remote branch on Dokku side (must match global deploy-branch)'
+    required: false
+    default: 'main'
+  telegram_bot_token:
+    description: 'Telegram bot token for failure alerts (optional)'
+    required: false
+    default: ''
+  telegram_chat_id:
+    description: 'Telegram chat id for failure alerts (optional)'
+    required: false
+    default: ''
+  kuma_push_url:
+    description: 'Uptime Kuma push monitor URL (optional)'
+    required: false
+    default: ''
+
+outputs:
+  app_name:
+    description: 'Echoed app name for downstream steps'
+    value: ${{ inputs.app_name }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Install cloudflared
+      shell: bash
+      run: |
+        if ! command -v cloudflared >/dev/null 2>&1; then
+          curl -sSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /usr/local/bin/cloudflared
+          chmod +x /usr/local/bin/cloudflared
+        fi
+        cloudflared --version
+
+    - name: Configure SSH over Cloudflare Access
+      shell: bash
+      env:
+        CF_ACCESS_CLIENT_ID: ${{ inputs.cf_client_id }}
+        CF_ACCESS_CLIENT_SECRET: ${{ inputs.cf_client_secret }}
+      run: |
+        mkdir -p ~/.ssh
+        printf '%s\n' "${{ inputs.ssh_key }}" > ~/.ssh/dokku_ci
+        chmod 600 ~/.ssh/dokku_ci
+        cat >~/.ssh/config <<CFG
+        Host dokku
+          HostName ${{ inputs.dokku_host }}
+          User dokku
+          IdentityFile ~/.ssh/dokku_ci
+          StrictHostKeyChecking accept-new
+          ProxyCommand cloudflared access ssh --hostname %h --service-token-id $CF_ACCESS_CLIENT_ID --service-token-secret $CF_ACCESS_CLIENT_SECRET
+        CFG
+
+    - name: Smoke-test SSH to Dokku
+      shell: bash
+      run: |
+        ssh -o BatchMode=yes -o ConnectTimeout=30 dokku version
+
+    - name: Push to Dokku
+      id: push
+      shell: bash
+      env:
+        APP: ${{ inputs.app_name }}
+        GIT_REF: ${{ inputs.git_ref }}
+        REMOTE_BRANCH: ${{ inputs.remote_branch }}
+      run: |
+        git remote remove dokku 2>/dev/null || true
+        git remote add dokku "dokku@dokku:$APP"
+        git push dokku "$GIT_REF":"$REMOTE_BRANCH" 2>&1 | tee /tmp/dokku-push.log
+        STATUS=${PIPESTATUS[0]}
+        echo "push_status=$STATUS" >> "$GITHUB_OUTPUT"
+        exit "$STATUS"
+
+    - name: On failure — capture VPS-side forensics
+      if: failure()
+      shell: bash
+      env:
+        APP: ${{ inputs.app_name }}
+      run: |
+        ssh -o BatchMode=yes -o ConnectTimeout=30 dokku /usr/local/bin/dokku-fail-report.sh "$APP" > failure-report.txt 2>&1 || {
+          echo "(could not fetch VPS failure report)" > failure-report.txt
+        }
+        # Append local push log for completeness
+        {
+          echo ""
+          echo "=== LOCAL git push LOG ==="
+          cat /tmp/dokku-push.log 2>/dev/null || echo "(no local push log)"
+        } >> failure-report.txt
+        echo "---- Tail of failure-report.txt ----"
+        tail -100 failure-report.txt
+
+    - name: On failure — upload artifact
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: dokku-fail-${{ inputs.app_name }}-${{ github.run_id }}
+        path: failure-report.txt
+        retention-days: 90
+
+    - name: On failure — Telegram alert
+      if: failure() && inputs.telegram_bot_token != '' && inputs.telegram_chat_id != ''
+      shell: bash
+      env:
+        BOT: ${{ inputs.telegram_bot_token }}
+        CHAT: ${{ inputs.telegram_chat_id }}
+        APP: ${{ inputs.app_name }}
+      run: |
+        SHA_SHORT="${GITHUB_SHA:0:7}"
+        RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+        TAIL=$(tail -30 failure-report.txt 2>/dev/null | head -c 2500 || echo "(no report)")
+        MSG=$(printf '🔴 Deploy FAILED: %s\nSHA: %s\nActor: %s\nRun: %s\n\nTail:\n```\n%s\n```' \
+          "$APP" "$SHA_SHORT" "$GITHUB_ACTOR" "$RUN_URL" "$TAIL")
+        curl -sS -X POST "https://api.telegram.org/bot$BOT/sendMessage" \
+          --data-urlencode "chat_id=$CHAT" \
+          --data-urlencode "parse_mode=Markdown" \
+          --data-urlencode "text=$MSG" || true
+
+    - name: On success — Uptime Kuma heartbeat
+      if: success() && inputs.kuma_push_url != ''
+      shell: bash
+      env:
+        URL: ${{ inputs.kuma_push_url }}
+        APP: ${{ inputs.app_name }}
+      run: |
+        curl -fsS "${URL}?status=up&msg=deploy+ok+${GITHUB_SHA:0:7}" || true
+
+    - name: On failure — Uptime Kuma down heartbeat
+      if: failure() && inputs.kuma_push_url != ''
+      shell: bash
+      env:
+        URL: ${{ inputs.kuma_push_url }}
+      run: |
+        curl -fsS "${URL}?status=down&msg=deploy+failed+${GITHUB_SHA:0:7}" || true
