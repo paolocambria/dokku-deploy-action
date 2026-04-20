@@ -30,14 +30,6 @@ inputs:
     description: 'Remote branch on Dokku side (must match global deploy-branch)'
     required: false
     default: 'main'
-  telegram_bot_token:
-    description: 'Telegram bot token for failure alerts (optional)'
-    required: false
-    default: ''
-  telegram_chat_id:
-    description: 'Telegram chat id for failure alerts (optional)'
-    required: false
-    default: ''
   kuma_push_url:
     description: 'Uptime Kuma push monitor URL (optional)'
     required: false
@@ -124,23 +116,11 @@ runs:
         path: failure-report.txt
         retention-days: 90
 
-    - name: On failure — Telegram alert
-      if: failure() && inputs.telegram_bot_token != '' && inputs.telegram_chat_id != ''
-      shell: bash
-      env:
-        BOT: ${{ inputs.telegram_bot_token }}
-        CHAT: ${{ inputs.telegram_chat_id }}
-        APP: ${{ inputs.app_name }}
-      run: |
-        SHA_SHORT="${GITHUB_SHA:0:7}"
-        RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-        TAIL=$(tail -30 failure-report.txt 2>/dev/null | head -c 2500 || echo "(no report)")
-        MSG=$(printf '🔴 Deploy FAILED: %s\nSHA: %s\nActor: %s\nRun: %s\n\nTail:\n```\n%s\n```' \
-          "$APP" "$SHA_SHORT" "$GITHUB_ACTOR" "$RUN_URL" "$TAIL")
-        curl -sS -X POST "https://api.telegram.org/bot$BOT/sendMessage" \
-          --data-urlencode "chat_id=$CHAT" \
-          --data-urlencode "parse_mode=Markdown" \
-          --data-urlencode "text=$MSG" || true
+    # Telegram notifications are centralised at the Dokku level
+    # (telegram-notifier plugin on the VPS). Configure with
+    # `dokku telegram:silence <app>` / `dokku telegram:unsilence <app>`.
+    # The plugin fires on every pre-build + post-deploy regardless of
+    # which repo pushed — no per-repo config needed.
 
     - name: On success — Uptime Kuma heartbeat
       if: success() && inputs.kuma_push_url != ''
