@@ -93,7 +93,7 @@ runs:
       run: |
         git remote remove dokku 2>/dev/null || true
         git remote add dokku "dokku@dokku:$APP"
-        git push dokku "$GIT_REF":"$REMOTE_BRANCH" 2>&1 | tee /tmp/dokku-push.log
+        git push --force dokku "$GIT_REF":"$REMOTE_BRANCH" 2>&1 | tee /tmp/dokku-push.log
         STATUS=${PIPESTATUS[0]}
         echo "push_status=$STATUS" >> "$GITHUB_OUTPUT"
         exit "$STATUS"
